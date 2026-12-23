@@ -15,7 +15,8 @@ Works with any agentic coding tool that supports `SKILL.md` skills (for example:
 | [`scaffold-doctor`](#scaffold-doctor) | `"scaffold doctor"` | Read-only audit for scaffold drift, skill/config validity, `.gitignore`/secret hygiene, and entrypoints | `scripts/doctor_check.py` |
 | [`improvement-plan-with-metrics`](#improvement-plan-with-metrics) | `"improvement plan with metrics"` | Build evidence-backed plans with measured baselines, targets, guardrails, and phase gates | `references/plan-template.md` |
 | [`devils-advocate-spec-implementation`](#devils-advocate-spec-implementation) | Implement plan with devil's advocate | Execute approved specs strictly with adversarial decision gates and traceability matrices | `references/devils-advocate-prompts.md` |
-| [`review-loop`](#review-loop) | `"review loop"` / `/review-loop` | Bounded (max 10 loops) hierarchical multi-repo adversarial review-and-fix loop with delta-first checks and full confirmation gates | `scripts/prepare_review_snapshot.py`, `references/*.md` |
+| [`review-loop`](#review-loop) | `"review loop"` / `/review-loop` | Bounded (max 10 loops) self-contained hierarchical multi-repo adversarial review-and-fix loop with flexible scoping (changes, targets, chat/requirements, tickets, branches, authors, time windows, full repo), delta-first checks, full confirmation gates, and a hard no-commit/no-push rule | `scripts/prepare_review_snapshot.py`, `references/*.md`, `references/bundled/` |
+| [`review-loop-antigravity`](#review-loop-antigravity) | `"review loop antigravity"` / `/review-loop-antigravity` | Antigravity-specific variant of `review-loop` (retains optional commit-on-`CONFIRMED_CLEAN` policy and Antigravity model snapshot; use `review-loop` for the generalized, self-contained, never-commit version) | `scripts/prepare_review_snapshot.py`, `references/*.md` |
 | [`sync-skills`](#sync-skills) | `"sync skills"` / `/sync-skills` | Copy/sync all skills in this repo to explicit global skill directories across agentic AI tools | `scripts/sync_skills.py` |
 
 ## Installing Globally
@@ -98,7 +99,7 @@ flowchart TD
     Plan --> Impl["devils-advocate-spec-implementation<br/>(Strict-to-spec + adversarial gates)"]
     Impl --> Loop["review-loop<br/>(Delta-first multi-repo review & fix)"]
     Loop -->|"re-check repo health"| Doc
-    Loop -->|"CONFIRMED_CLEAN"| Ready["Ready for review / optional commit"]
+    Loop -->|"CONFIRMED_CLEAN"| Ready["Ready for manual review & commit"]
 ```
 
 Key handoffs:
@@ -127,8 +128,8 @@ Key handoffs:
 | `review-loop` | 3 – 45+ min | Medium – Very High | ~20K – 300K+ | Yes (hierarchical per-repo + specialists) | Number of repos, diff/repo size, rounds (1–10), `TIER-HIGH` skeptic passes |
 
 **Ways to keep token cost low:**
-- Use `review-loop` in default **change-scoped** mode rather than `full code` unless you truly need a whole-repo audit.
-- Let `review-loop` route mechanical steps (snapshot prep, lookups) to `TIER-FAST` and reserve `TIER-HIGH` for adversarial skeptics, probes, security audits, and full confirmation gates.
+- Scope `review-loop` precisely (default change-scoped, or targeted files, ticket IDs, branches, authors, or time windows) rather than `full code` unless you truly need a whole-repo audit.
+- Let `review-loop` use progressive reference loading, conditional specialist fan-out, single-repo direct dispatch, and capability-tier routing (`TIER-FAST` for mechanical steps, `TIER-HIGH` reserved for adversarial skeptics, probes, security audits, and full confirmation gates) without ever dropping fresh context.
 - Keep `devils-advocate-spec-implementation` scoped to non-trivial decisions—skip the challenge gate for mechanical renames or trivial one-liners.
 - Run deterministic helper scripts (`doctor_check.py`, `check_env.py`, `prepare_review_snapshot.py`, `sync_skills.py`) directly rather than asking the agent to manually inspect every file.
 
@@ -221,17 +222,26 @@ Key handoffs:
 - **Pairs with:** Consumes plans from `improvement-plan-with-metrics` (or PRDs/ADRs); pairs cleanly with `review-loop` afterward.
 
 ### `review-loop`
-- **What it does:** Runs a bounded (max **10 loops**), adversarial, fresh-context review-and-fix loop across one or more repositories with uncommitted or unpushed changes (or full codebases when explicitly requested).
+- **What it does:** Runs a bounded (max **10 loops**), adversarial, fresh-context review-and-fix loop across one or more repositories—scoped flexibly by uncommitted/unpushed changes, explicit files/targets, requirements, active chat context, ticket IDs, branches, authors, time windows, commit ranges, or full codebases. **Never commits or pushes.**
 - **How it functions:**
-  1. **Snapshot Prep:** Runs `prepare_review_snapshot.py` (stdlib-only, Python 3.8+) to generate isolated per-repo snapshots (`repo_manifest.json`, `repo_file_list.txt`, `status.txt`, `diff.txt` / round-over-round `delta.diff`, raw-byte `eol_bom_report.txt`) with secret redaction, transitive rename taint closure, and symlink/junction protection.
-  2. **Hierarchical Multi-Repo Review:** When 2+ repos are in scope, spawns one isolated coordinator per repo, which spawns fresh specialist reviewers (adversarial skeptic, bug-class probe, security, simplification, test coverage, research) using capability tiers (`TIER-HIGH` / `TIER-BALANCED` / `TIER-FAST` / `TIER-ORCH`) with live model lookup and fallback rules. Author rationale (`CLAIM`) is withheld from reviewers.
-  3. **Reconcile & Fix:** Main caller verifies each finding against live files on disk (`CONTRACT_MISREAD` / `ACTIONABLE` / `TRADE_OFF` / `NOISE`) and dispatches separate per-repo fix agents.
-  4. **Delta-First → Full Confirmation Cadence:** Round 1 reviews all in-scope changes (or full repo). Round 2+ checks only files changed since the previous loop **plus** linked callers/configs and adjacent existing code for the same bug class. When a delta round passes clean, **one full confirmation review** runs before marking `CONFIRMED_CLEAN`.
-  5. **Max-Loop Final Pass:** If `round` hits `10` without `CONFIRMED_CLEAN`, runs **one final review-only full-diff pass** (no fixes), reports remaining findings, and suggests running `/review-loop` again.
-  6. **Strict Commit Gate:** Never commits or pushes by default. Even if the user asks to commit, commits **only** when the final verdict is `CONFIRMED_CLEAN`; otherwise withholds the commit, asks the user to commit manually, and provides a suggested commit message.
-- **Bundled files:** `skills/review-loop/scripts/prepare_review_snapshot.py`, `skills/review-loop/references/reviewer-prompts.md`, `skills/review-loop/references/model-tiers-and-skills.md`.
-- **Time / tokens:** ~3–45+ min, ~20K–300K+ tokens (typical 2–3 round single-repo change review is at the lower end; multi-repo or 8–10 round loops with `TIER-HIGH` reviewers sit at the higher end).
-- **Pairs with:** Often follows `devils-advocate-spec-implementation`; complements `scaffold-doctor` and optional companion skills (`code-review-and-quality`, `doubt-driven-development`, `code-simplification`, `security-and-hardening`, `debugging-and-error-recovery`, `test-driven-development`, `git-workflow-and-versioning`).
+  1. **Flexible Scope & Snapshot Prep:** Translates prompt targets/filters into `prepare_review_snapshot.py` (`full-changes`, `scoped`, `delta`, or `full-repo`; stdlib-only, Python 3.8+) to generate isolated per-repo snapshots (`repo_manifest.json`, `repo_file_list.txt`, `status.txt`, `diff.txt` / round-over-round `delta.diff`, raw-byte `eol_bom_report.txt`) with secret redaction, transitive rename taint closure (even under `--target`), diverged `A..B` merge-base handling, clean merge commit diffs, and symlink/junction protection.
+  2. **Unified Fresh-Context Review & Parallel Multi-Repo Isolation:** Defaults to **one fresh `TIER-HIGH` unified reviewer per repo/round** (covering adversarial correctness, edge cases, security/hygiene, linked-code breakage, and test gaps in a single pass to avoid 3–4× duplicate context cost). Parallel subagents isolate **2+ repos or distinct objectives**. Separate specialist subagents (`security-auditor`, `test-engineer`, `web-performance-auditor`, `bug-class probe`, `code-simplification`) are **escalation-only**. Author rationale (`CLAIM`) is withheld from reviewers.
+  3. **Reconcile & Fix:** Main caller verifies each finding against live files on disk (`CONTRACT_MISREAD` / `ACTIONABLE` / `TRADE_OFF` / `NOISE`) and dispatches separate per-repo fix agents (which never commit, push, or switch branches).
+  4. **Delta-First → Full Confirmation Cadence:** Round 1 reviews the full in-scope baseline. Round 2+ checks only files changed since the previous loop **plus** linked callers/configs and adjacent existing code for the same bug class (`baseline_dirty` excludes pre-existing out-of-scope dirty/unpushed files on `delta`-after-`scoped`). When a delta round passes clean, **one fresh full confirmation review** runs before marking `CONFIRMED_CLEAN` (and clean repos exit early in multi-repo runs).
+  5. **Max-Loop Final Pass:** If `round` hits `10` without `CONFIRMED_CLEAN`, runs **one final review-only full pass** (no fixes), reports remaining findings, and suggests running `/review-loop` again.
+  6. **Hard No-Commit / No-Push Rule & Change Summary:** Always reports a concise **Summary of Changes Made & Why**. **Never** executes `git commit` or `git push` under any condition. If the user explicitly asks to commit, provides **only a suggested commit message**—and **only** when the final verdict is `CONFIRMED_CLEAN`; otherwise reports the final verdict only.
+- **Bundled files:** `skills/review-loop/scripts/prepare_review_snapshot.py`, modular references under `skills/review-loop/references/` (`scope-resolution.md`, `model-routing.md`, `prompts.md`, `domain-checklists.md`, `bundled-skills.md`), and self-contained bundled companion skills, reviewer personas, shared checklists, and MIT `LICENSE` under `skills/review-loop/references/bundled/`.
+- **Time / tokens:** ~3–45+ min, ~20K–300K+ tokens (typical 2–3 round single-repo scoped review is at the lower end; multi-repo or 8–10 round loops with `TIER-HIGH` reviewers sit at the higher end).
+- **Pairs with:** Often follows `devils-advocate-spec-implementation`; complements `scaffold-doctor`. Requires **no external plugins** — all referenced companion skills (`code-review-and-quality`, `doubt-driven-development`, `code-simplification`, `security-and-hardening`, `debugging-and-error-recovery`, `test-driven-development`, `performance-optimization`, `git-workflow-and-versioning` [read-only commit-message/hygiene reference], `devils-advocate-spec-implementation`), personas (`code-reviewer`, `security-auditor`, `test-engineer`, `web-performance-auditor`), and checklists are bundled directly inside `skills/review-loop/references/bundled/`.
+
+### `review-loop-antigravity`
+- **What it does:** Antigravity-specific sibling of `review-loop` tailored to Antigravity's built-in subagent personas and current Gemini/Antigravity model snapshot.
+- **Key differences from `review-loop`:**
+  - **External companion skills** instead of vendored bundles under `references/bundled/`.
+  - **Commit/push policy:** Never commits or pushes by default, but allows committing/pushing when the user explicitly requests it **and** the final verdict is `CONFIRMED_CLEAN` (after staging intended non-sensitive files and running a `git diff --staged --name-only` secret check).
+  - **Scope modes:** `full-changes` (uncommitted + unpushed) and `full-repo` (does not yet include `review-loop`'s flexible `--mode scoped` filters).
+- **Bundled files:** `skills/review-loop-antigravity/scripts/prepare_review_snapshot.py`, `skills/review-loop-antigravity/references/reviewer-prompts.md`, and `skills/review-loop-antigravity/references/model-tiers-and-skills.md`.
+- **Pairs with:** Use `review-loop` for the generalized, self-contained, hard no-commit version across any agentic tool; use `review-loop-antigravity` if you specifically want Antigravity-native model routing and optional commit-on-clean behavior.
 
 ### `sync-skills`
 - **What it does:** Copies skills from this repo (or any `--source` directory) into the global skills directories of installed/selected agentic AI tools without hardcoded tool paths in the script.
@@ -257,7 +267,7 @@ Key handoffs:
 ## Safety & Cross-Platform Notes
 
 - **Secrets:** `env-setup` and `check_env.py` report key names only (never values); `prepare_review_snapshot.py` redacts sensitive paths and tracks chained renames transitively; `doctor_check.py` flags tracked sensitive files.
-- **Non-destructive defaults:** `sync-skills` leaves unrelated global skills untouched; `scaffold-update` never overwrites user-modified files silently; `review-loop` never commits or pushes by default (and refuses to commit if the final verdict is not clean).
+- **Non-destructive defaults:** `sync-skills` leaves unrelated global skills untouched; `scaffold-update` never overwrites user-modified files silently; `review-loop` never commits or pushes under any condition (and `review-loop-antigravity` only commits/pushes if explicitly requested and `CONFIRMED_CLEAN`).
 - **Cross-platform:** All bundled Python scripts are stdlib-only and designed for Linux, macOS, and Windows (handling LF/CRLF/BOM checks, `pathlib` paths, and Windows NTFS junctions).
 
 ## License

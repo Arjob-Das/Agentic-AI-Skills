@@ -2,7 +2,8 @@
 """Read-only multi-repo snapshot generator for the review-loop skill.
 
 Generates per-repo status, isolated repo_manifest.json, full-repo index
-(repo_file_list.txt), diff (uncommitted + unpushed or full-repo inventory),
+(repo_file_list.txt), diff (uncommitted + unpushed, flexible scoped targets/
+branches/commits/authors/time-windows/tickets, or full-repo inventory),
 round-over-round delta diffs (SHA-256 + lightweight blobs + git show fallback),
 and a streaming raw-byte EOL/BOM/trailing-LF report (including files inside
 untracked dirs and BOM-prefixed UTF-16/UTF-32 detection; BOM-less UTF-16/32
@@ -941,6 +942,559 @@ def redact_sensitive_diff_sections(diff_text: str, tainted: set[str]) -> str:
     return "".join(out)
 
 
+def escape_posix_ere(text: str) -> str:
+    """Escape POSIX ERE metacharacters for literal matching under `git log -E`."""
+    return re.sub(r"([.\\^$*+?()\[\]{}|])", r"\\\1", text)
+
+
+def validate_git_ref_arg(label: str, val: str) -> str | None:
+    """Reject empty, NUL-containing, whitespace-containing, or flag-like git refs."""
+    if not val or not val.strip():
+        return f"{label} must not be empty"
+    if "\x00" in val or any(ch.isspace() for ch in val):
+        return f"{label} contains invalid whitespace or NUL byte: {val!r}"
+    if val.startswith("-"):
+        return f"{label} must not start with '-': {val!r}"
+    return None
+
+
+def normalize_time_expr(val: str) -> str:
+    """Normalize shorthand durations like '24h', '7d', '2w' into git approxidate strings."""
+    s = val.strip()
+    m = re.match(r"^(\d+)\s*([smhdwSMHDW])\Z", s)
+    if not m:
+        return s
+    num = m.group(1)
+    unit_map = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+    return f"{num} {unit_map[m.group(2).lower()]} ago"
+
+
+def validate_text_filter_arg(label: str, val: str) -> str | None:
+    if not val or not val.strip():
+        return f"{label} must not be empty"
+    if "\x00" in val:
+        return f"{label} must not contain NUL bytes: {val!r}"
+    return None
+
+
+def target_matches_path(rel_path: str, targets: list[str]) -> bool:
+    """Check whether a repo-relative POSIX path matches any normalized --target entry."""
+    if not targets:
+        return True
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    for t in targets:
+        if t == ".":
+            return True
+        if norm == t or norm.startswith(t + "/"):
+            return True
+        if any(ch in t for ch in "*?["):
+            from fnmatch import fnmatch
+            if fnmatch(norm, t):
+                return True
+    return False
+
+
+def normalize_target_arg(val: str) -> tuple[str | None, str | None]:
+    """Validate and normalize a relative repo target path/pathspec."""
+    if not val or not val.strip():
+        return None, "--target must not be empty"
+    if "\x00" in val:
+        return None, f"--target contains NUL byte: {val!r}"
+    norm = val.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm:
+        norm = "."
+    if norm.startswith(("-", ":")):
+        return None, f"--target must not start with '-' or ':': {val!r}"
+    if os.path.isabs(norm) or re.match(r"^[A-Za-z]:", norm):
+        return None, f"--target must be relative to the repository root: {val!r}"
+    parts = [p for p in norm.split("/") if p]
+    if ".." in parts:
+        return None, f"--target must not contain '..' traversal: {val!r}"
+    return norm, None
+
+
+def detect_default_base_ref(repo: Path, target_branch: str) -> str | None:
+    """Auto-detect the repo's default base branch distinct from target_branch."""
+    norm_target = re.sub(r"^(?:refs/heads/|refs/remotes/[^/]+/|origin/)", "", target_branch)
+    sym = run_git(repo, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+    if sym.returncode == 0 and sym.stdout.strip():
+        ref = sym.stdout.strip()
+        short_ref = ref[len("refs/remotes/"):] if ref.startswith("refs/remotes/") else ref
+        norm_sym = re.sub(r"^(?:refs/heads/|refs/remotes/[^/]+/|origin/)", "", short_ref)
+        if norm_sym == norm_target or short_ref == target_branch:
+            # Target branch IS the repository's default branch; do not fall back to develop/master
+            return None
+        chk = run_git(repo, ["rev-parse", "--verify", f"{short_ref}^{{commit}}"])
+        if chk.returncode == 0 and chk.stdout.strip():
+            return short_ref
+    candidates = ["main", "master", "origin/main", "origin/master", "develop", "origin/develop"]
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        norm_cand = re.sub(r"^(?:refs/heads/|refs/remotes/[^/]+/|origin/)", "", cand)
+        if norm_cand == norm_target or cand == target_branch:
+            continue
+        chk = run_git(repo, ["rev-parse", "--verify", f"{cand}^{{commit}}"])
+        if chk.returncode == 0 and chk.stdout.strip():
+            return cand
+    return None
+
+
+def resolve_scoped_selection(
+    repo: Path,
+    git_state: dict[str, Any],
+    scope_cfg: dict[str, Any],
+    explicit_repo: bool,
+) -> dict[str, Any]:
+    """Resolve flexible scoped review targets, commits, branches, authors, time windows, and tickets."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    rename_edges: list[tuple[str, str]] = []
+
+    targets: list[str] = list(scope_cfg.get("targets", []))
+    branch: str | None = scope_cfg.get("branch")
+    base: str | None = scope_cfg.get("base")
+    commit_range: str | None = scope_cfg.get("commit_range")
+    commits: list[str] = list(scope_cfg.get("commits", []))
+    author: str | None = scope_cfg.get("author")
+    since: str | None = scope_cfg.get("since")
+    until: str | None = scope_cfg.get("until")
+    last_commits: int | None = scope_cfg.get("last_commits")
+    tickets: list[str] = list(scope_cfg.get("tickets", []))
+    greps: list[str] = list(scope_cfg.get("greps", []))
+    include_wt: bool = bool(scope_cfg.get("include_working_tree", False))
+
+    has_commit_selectors = any([
+        branch,
+        commit_range,
+        commits,
+        author,
+        since,
+        until,
+        last_commits is not None,
+        tickets,
+        greps,
+    ])
+    has_log_filters = any([author, since, until, last_commits is not None, tickets, greps])
+
+    matched_shas: list[str] = []
+    matched_commits: list[str] = []
+    cumulative_base: str | None = None
+    cumulative_tip: str | None = None
+    resolved_base_ref: str | None = base
+    checked_out_branch_matches: bool | None = None
+    scoped_commit_paths: list[str] = []
+    scoped_target_paths: list[str] = []
+    scoped_wt_paths: list[str] = []
+    scoped_wt_untracked: list[str] = []
+    ref_missing_in_repo = False
+
+    # 1. Resolve commit-based selection if any commit/branch/log selector is active
+    if has_commit_selectors:
+        if not git_state["has_commits"]:
+            warnings.append("Repository has no commits yet; commit-based scope matched 0 commits")
+        elif commits:
+            resolved_shas: list[str] = []
+            seen_shas: set[str] = set()
+            for cref in commits:
+                chk = run_git(repo, ["rev-parse", "--verify", f"{cref}^{{commit}}"])
+                if chk.returncode != 0 or not chk.stdout.strip():
+                    if explicit_repo:
+                        errors.append(f"Commit ref not found in {repo}: {cref}")
+                    else:
+                        ref_missing_in_repo = True
+                        warnings.append(f"Commit ref {cref!r} not found in auto-discovered repo {repo}; skipping")
+                        break
+                else:
+                    sha = chk.stdout.strip()
+                    if sha not in seen_shas:
+                        seen_shas.add(sha)
+                        resolved_shas.append(sha)
+            if not errors and not ref_missing_in_repo and resolved_shas:
+                if has_log_filters:
+                    cmd = ["rev-list", "--no-walk=sorted", "--reverse", "-E", "-i"]
+                    if author:
+                        cmd.append(f"--author={author}")
+                    if since:
+                        cmd.append(f"--since={since}")
+                    if until:
+                        cmd.append(f"--until={until}")
+                    grep_count = len(tickets) + len(greps)
+                    if grep_count > 1:
+                        cmd.append("--all-match")
+                    for t in tickets:
+                        cmd.append(f"--grep={escape_posix_ere(t)}")
+                    for g in greps:
+                        cmd.append(f"--grep={g}")
+                    if last_commits is not None:
+                        cmd.append(f"--max-count={last_commits}")
+                    cmd.extend(resolved_shas)
+                    rl = run_git(repo, cmd)
+                    if rl.returncode != 0:
+                        errors.append(f"git rev-list (scoped commits) failed: {rl.stderr.strip()}")
+                    else:
+                        matched_shas = [ln.strip() for ln in rl.stdout.splitlines() if ln.strip()]
+                else:
+                    matched_shas = resolved_shas
+                # --no-walk ignores pathspecs in git rev-list; filter explicit commits by diff-tree when --target is set
+                if not errors and matched_shas and targets:
+                    filtered_shas: list[str] = []
+                    for sha in matched_shas:
+                        p_res = run_git(repo, ["diff-tree", "--root", "-m", "--first-parent", "--no-commit-id", "--name-only", "-r", "-z", sha])
+                        if p_res.returncode == 0:
+                            cpaths = [p for p in p_res.stdout.split("\0") if p]
+                            if any(target_matches_path(p, targets) for p in cpaths):
+                                filtered_shas.append(sha)
+                    matched_shas = filtered_shas
+        else:
+            rev_args: list[str] = []
+            range_left: str | None = None
+            range_right: str | None = None
+            can_use_cumulative = False
+
+            if commit_range:
+                if "..." in commit_range:
+                    left_raw, right_raw = commit_range.split("...", 1)
+                    range_left = left_raw or "HEAD"
+                    range_right = right_raw or "HEAD"
+                elif ".." in commit_range:
+                    left_raw, right_raw = commit_range.split("..", 1)
+                    range_left = left_raw or "HEAD"
+                    range_right = right_raw or "HEAD"
+                else:
+                    errors.append(f"--commit-range must contain '..' or '...' (use --commit for a single commit): {commit_range!r}")
+
+                if not errors and range_left and range_right:
+                    for side_label, side_ref in (("range start", range_left), ("range end", range_right)):
+                        ref_err = validate_git_ref_arg(side_label, side_ref)
+                        if ref_err:
+                            errors.append(ref_err)
+                            break
+                        chk = run_git(repo, ["rev-parse", "--verify", f"{side_ref}^{{commit}}"])
+                        if chk.returncode != 0 or not chk.stdout.strip():
+                            if explicit_repo:
+                                errors.append(f"Invalid {side_label} ref {side_ref!r} in {repo}")
+                            else:
+                                ref_missing_in_repo = True
+                                warnings.append(f"Range ref {side_ref!r} not found in auto-discovered repo {repo}; skipping")
+                                break
+                    if not errors and not ref_missing_in_repo:
+                        rev_args = [f"{range_left}..{range_right}"]
+                        tip_chk = run_git(repo, ["rev-parse", "--verify", f"{range_right}^{{commit}}"])
+                        tip_sha = tip_chk.stdout.strip() if tip_chk.returncode == 0 else ""
+                        if tip_sha:
+                            norm_r = re.sub(r"^refs/heads/", "", range_right)
+                            checked_out_branch_matches = (git_state["branch"] == norm_r) or (
+                                git_state["branch"] == "(detached)" and git_state["head_sha"] == tip_sha
+                            )
+                            if not checked_out_branch_matches:
+                                warnings.append(
+                                    f"Range tip {range_right!r} is not currently checked out (active: {git_state['branch']!r}); "
+                                    "diff.txt reflects the range commits, while eol_bom_report.txt and on-disk reads reflect the checked-out tree."
+                                )
+                        if not has_log_filters:
+                            mb = run_git(repo, ["merge-base", range_left, range_right])
+                            if mb.returncode == 0 and mb.stdout.strip() and tip_sha:
+                                # Always use merge-base so diverged A..B matches git rev-list A..B instead of reverting A
+                                cumulative_base = mb.stdout.strip()
+                                cumulative_tip = tip_sha
+                                can_use_cumulative = True
+            elif branch:
+                b_chk = run_git(repo, ["rev-parse", "--verify", f"{branch}^{{commit}}"])
+                if b_chk.returncode != 0 or not b_chk.stdout.strip():
+                    if explicit_repo:
+                        errors.append(f"Branch/ref not found in {repo}: {branch}")
+                    else:
+                        ref_missing_in_repo = True
+                        warnings.append(f"Branch/ref {branch!r} not found in auto-discovered repo {repo}; skipping")
+                else:
+                    branch_sha = b_chk.stdout.strip()
+                    norm_b = re.sub(r"^refs/heads/", "", branch)
+                    checked_out_branch_matches = (git_state["branch"] == norm_b)
+                    if not checked_out_branch_matches:
+                        warnings.append(
+                            f"Target branch {branch!r} is not currently checked out (active: {git_state['branch']!r}); "
+                            "diff.txt reflects the target branch commits, while eol_bom_report.txt and on-disk reads reflect the checked-out tree."
+                        )
+                    if base:
+                        base_chk = run_git(repo, ["rev-parse", "--verify", f"{base}^{{commit}}"])
+                        if base_chk.returncode != 0 or not base_chk.stdout.strip():
+                            if explicit_repo:
+                                errors.append(f"Base ref not found in {repo}: {base}")
+                            else:
+                                ref_missing_in_repo = True
+                                warnings.append(f"Base ref {base!r} not found in auto-discovered repo {repo}; skipping")
+                        else:
+                            resolved_base_ref = base
+                    else:
+                        resolved_base_ref = detect_default_base_ref(repo, branch)
+                        if not resolved_base_ref and not has_log_filters:
+                            warnings.append(
+                                f"Could not auto-detect a distinct base branch for {branch!r}; "
+                                "pass --base or a commit/time filter (falling back to upstream or tip commit)"
+                            )
+                            up = run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", f"{branch}@{{u}}"])
+                            if up.returncode == 0 and up.stdout.strip():
+                                resolved_base_ref = up.stdout.strip()
+                    if not errors and not ref_missing_in_repo:
+                        if resolved_base_ref:
+                            rev_args = [f"{resolved_base_ref}..{branch}"]
+                            if not has_log_filters:
+                                mb = run_git(repo, ["merge-base", resolved_base_ref, branch])
+                                if mb.returncode == 0 and mb.stdout.strip():
+                                    cumulative_base = mb.stdout.strip()
+                                    cumulative_tip = branch_sha
+                                    can_use_cumulative = True
+                        else:
+                            rev_args = [branch]
+                            if not has_log_filters and last_commits is None:
+                                last_commits = 1
+            else:
+                rev_args = ["HEAD"]
+
+            if not errors and not ref_missing_in_repo and rev_args:
+                cmd = ["rev-list", "--reverse", "-E", "-i"]
+                if author:
+                    cmd.append(f"--author={author}")
+                if since:
+                    cmd.append(f"--since={since}")
+                if until:
+                    cmd.append(f"--until={until}")
+                grep_count = len(tickets) + len(greps)
+                if grep_count > 1:
+                    cmd.append("--all-match")
+                for t in tickets:
+                    cmd.append(f"--grep={escape_posix_ere(t)}")
+                for g in greps:
+                    cmd.append(f"--grep={g}")
+                if last_commits is not None:
+                    cmd.append(f"--max-count={last_commits}")
+                cmd.extend(rev_args)
+                if targets:
+                    cmd.extend(["--", *targets])
+                rl = run_git(repo, cmd)
+                if rl.returncode != 0:
+                    errors.append(f"git rev-list (scoped) failed: {rl.stderr.strip()}")
+                else:
+                    matched_shas = [ln.strip() for ln in rl.stdout.splitlines() if ln.strip()]
+                    if not matched_shas or not can_use_cumulative:
+                        cumulative_base = None
+                        cumulative_tip = None
+
+        if not errors and not ref_missing_in_repo and matched_shas:
+            fmt_res = run_git(
+                repo,
+                ["log", "--stdin", "--no-walk=unsorted", "--date=short", "--format=%h %ad %an %s"],
+                input_text="\n".join(matched_shas) + "\n",
+            )
+            if fmt_res.returncode != 0:
+                errors.append(f"git log (scoped summary) failed: {fmt_res.stderr.strip()}")
+            else:
+                matched_commits = [ln.rstrip("\r\n") for ln in split_lines_lf_only(fmt_res.stdout) if ln.strip()]
+
+            # Always collect rename/copy edges WITHOUT -- *targets first so sensitive-source renames propagate taint
+            if cumulative_base and cumulative_tip:
+                ns_res = run_git(repo, ["diff", "-M", "--name-status", "-z", f"{cumulative_base}..{cumulative_tip}"])
+                if ns_res.returncode != 0:
+                    errors.append(f"git diff --name-status (scoped) failed: {ns_res.stderr.strip()}")
+                else:
+                    all_paths, ns_edges = parse_name_status_z(ns_res.stdout)
+                    rename_edges.extend(ns_edges)
+                    scoped_commit_paths = [p for p in all_paths if target_matches_path(p, targets)]
+            else:
+                dt_res = run_git(
+                    repo,
+                    ["diff-tree", "--stdin", "--root", "-m", "--first-parent", "-M", "--no-commit-id", "--name-status", "-r", "-z"],
+                    input_text="\n".join(matched_shas) + "\n",
+                )
+                if dt_res.returncode != 0:
+                    errors.append(f"git diff-tree (scoped paths) failed: {dt_res.stderr.strip()}")
+                else:
+                    all_paths, dt_edges = parse_name_status_z(dt_res.stdout)
+                    rename_edges.extend(dt_edges)
+                    scoped_commit_paths = [p for p in all_paths if target_matches_path(p, targets)]
+
+    # 2. Target-only file listing (when --target is given without commit selectors)
+    if targets and not has_commit_selectors and not errors:
+        ls_res = run_git(repo, ["ls-files", "-co", "--exclude-standard", "-z", "--", *targets])
+        if ls_res.returncode != 0:
+            errors.append(f"git ls-files (scoped targets) failed: {ls_res.stderr.strip()}")
+        else:
+            scoped_target_paths = sorted(set(p for p in ls_res.stdout.split("\0") if p))
+
+    # 3. Working-tree changes (always included for target-only or when --include-working-tree is set)
+    if (include_wt or (targets and not has_commit_selectors)) and not errors and not ref_missing_in_repo:
+        st_cmd = ["status", "--porcelain=v1", "-uall", "-z"]
+        if targets:
+            st_cmd.extend(["--", *targets])
+        st_res = run_git(repo, st_cmd, no_optional_locks=True)
+        if st_res.returncode != 0:
+            errors.append(f"git status (scoped working tree) failed: {st_res.stderr.strip()}")
+        else:
+            wt_changed, wt_untracked, wt_edges = parse_status_paths(st_res.stdout)
+            scoped_wt_paths = wt_changed
+            scoped_wt_untracked = wt_untracked
+            rename_edges.extend(wt_edges)
+
+    in_scope_files = sorted(set(scoped_commit_paths) | set(scoped_target_paths) | set(scoped_wt_paths))
+    has_matches = bool(matched_shas or in_scope_files)
+
+    return {
+        "targets": targets,
+        "branch": branch,
+        "base": resolved_base_ref,
+        "commit_range": commit_range,
+        "commits": commits,
+        "author": author,
+        "since": since,
+        "until": until,
+        "last_commits": last_commits,
+        "tickets": tickets,
+        "greps": greps,
+        "include_working_tree": include_wt or (bool(targets) and not has_commit_selectors),
+        "has_commit_selectors": has_commit_selectors,
+        "checked_out_branch_matches": checked_out_branch_matches,
+        "matched_shas": matched_shas,
+        "matched_commits": matched_commits,
+        "cumulative_base": cumulative_base,
+        "cumulative_tip": cumulative_tip,
+        "scoped_commit_paths": scoped_commit_paths,
+        "scoped_target_paths": scoped_target_paths,
+        "scoped_wt_paths": scoped_wt_paths,
+        "scoped_wt_untracked": scoped_wt_untracked,
+        "in_scope_files": in_scope_files,
+        "rename_edges": rename_edges,
+        "has_matches": has_matches,
+        "ref_missing_in_repo": ref_missing_in_repo,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
+def build_scoped_diff(
+    repo: Path,
+    git_state: dict[str, Any],
+    scoped: dict[str, Any],
+    max_diff_bytes: int,
+    sensitive_paths: list[str],
+    tainted: set[str],
+) -> tuple[str, bool, list[str]]:
+    errors: list[str] = []
+    body_sections: list[str] = []
+    targets: list[str] = scoped["targets"]
+
+    body_sections.append("=== SCOPED REVIEW SPECIFICATION ===")
+    for key in ("branch", "base", "commit_range", "author", "since", "until", "last_commits"):
+        val = scoped.get(key)
+        if val is not None:
+            body_sections.append(f"{key}: {val}")
+    for key in ("commits", "tickets", "greps", "targets"):
+        vals = scoped.get(key)
+        if vals:
+            body_sections.append(f"{key}: {', '.join(vals)}")
+    body_sections.append(f"include_working_tree: {scoped['include_working_tree']}")
+    if scoped["checked_out_branch_matches"] is not None:
+        body_sections.append(f"checked_out_branch_matches: {scoped['checked_out_branch_matches']}")
+    body_sections.append("")
+
+    if sensitive_paths:
+        body_sections.append("=== SENSITIVE FILES REDACTED FROM DIFF ===")
+        body_sections.extend(f"{p} (SENSITIVE FILE - DIFF OMITTED)" for p in sorted(set(sensitive_paths)))
+        body_sections.append("")
+
+    if scoped["matched_commits"]:
+        body_sections.append(f"=== MATCHED COMMITS ({len(scoped['matched_commits'])}) ===")
+        body_sections.extend(scoped["matched_commits"])
+        body_sections.append("")
+        if scoped["cumulative_base"] and scoped["cumulative_tip"]:
+            stat_cmd = ["diff", "--stat", "-M", *DIFF_SAFE_FLAGS, f"{scoped['cumulative_base']}..{scoped['cumulative_tip']}"]
+            diff_cmd = ["diff", "-M", *DIFF_SAFE_FLAGS, f"{scoped['cumulative_base']}..{scoped['cumulative_tip']}"]
+            if targets:
+                stat_cmd.extend(["--", *targets])
+                diff_cmd.extend(["--", *targets])
+            stat_res = run_git(repo, stat_cmd)
+            if stat_res.returncode != 0:
+                errors.append(f"git diff --stat (scoped) failed: {stat_res.stderr.strip()}")
+            elif stat_res.stdout.strip():
+                body_sections.append(stat_res.stdout.rstrip())
+            diff_res = run_git(repo, diff_cmd)
+            if diff_res.returncode != 0:
+                errors.append(f"git diff (scoped) failed: {diff_res.stderr.strip()}")
+            elif diff_res.stdout:
+                body_sections.append(redact_sensitive_diff_sections(diff_res.stdout, tainted))
+        elif scoped["matched_shas"]:
+            dt_cmd = ["diff-tree", "--stdin", "--root", "-m", "--first-parent", "-M", "-p", *DIFF_SAFE_FLAGS]
+            if targets:
+                dt_cmd.extend(["--", *targets])
+            dt_res = run_git(repo, dt_cmd, input_text="\n".join(scoped["matched_shas"]) + "\n")
+            if dt_res.returncode != 0:
+                errors.append(f"git diff-tree (scoped) failed: {dt_res.stderr.strip()}")
+            elif dt_res.stdout:
+                body_sections.append(redact_sensitive_diff_sections(dt_res.stdout, tainted))
+
+    # Emit working-tree diff BEFORE large target file listings so max_diff_bytes never truncates actual diffs
+    if scoped["include_working_tree"] and scoped["scoped_wt_paths"]:
+        if git_state["has_commits"]:
+            wt_cmd = ["diff", "-M", *DIFF_SAFE_FLAGS, "HEAD"]
+            if targets:
+                wt_cmd.extend(["--", *targets])
+            wt_diff = run_git(repo, wt_cmd)
+            if wt_diff.returncode != 0:
+                errors.append(f"git diff HEAD (scoped working tree) failed: {wt_diff.stderr.strip()}")
+            elif wt_diff.stdout:
+                body_sections.append("=== SCOPED WORKING-TREE DIFF (vs HEAD) ===")
+                body_sections.append(redact_sensitive_diff_sections(wt_diff.stdout, tainted))
+        else:
+            st_cmd = ["diff", "--cached", "-M", *DIFF_SAFE_FLAGS]
+            us_cmd = ["diff", "-M", *DIFF_SAFE_FLAGS]
+            if targets:
+                st_cmd.extend(["--", *targets])
+                us_cmd.extend(["--", *targets])
+            staged = run_git(repo, st_cmd)
+            unstaged = run_git(repo, us_cmd)
+            if staged.returncode != 0:
+                errors.append(f"git diff --cached (scoped) failed: {staged.stderr.strip()}")
+            elif staged.stdout:
+                body_sections.append("=== SCOPED STAGED DIFF (unborn HEAD) ===")
+                body_sections.append(redact_sensitive_diff_sections(staged.stdout, tainted))
+            if unstaged.returncode != 0:
+                errors.append(f"git diff (scoped unstaged) failed: {unstaged.stderr.strip()}")
+            elif unstaged.stdout:
+                body_sections.append("=== SCOPED UNSTAGED DIFF (unborn HEAD) ===")
+                body_sections.append(redact_sensitive_diff_sections(unstaged.stdout, tainted))
+
+    if scoped["scoped_wt_untracked"]:
+        body_sections.append("=== SCOPED UNTRACKED FILES ===")
+        for rel in scoped["scoped_wt_untracked"]:
+            if is_sensitive_path(rel, tainted):
+                body_sections.append(f"{rel} (SENSITIVE FILE - DO NOT DUMP)")
+            else:
+                body_sections.append(rel)
+        body_sections.append("")
+
+    if scoped["scoped_target_paths"]:
+        body_sections.append(f"=== SCOPED TARGET FILES ON DISK ({len(scoped['scoped_target_paths'])}) ===")
+        body_sections.append("Inspect file_list.txt and read non-sensitive target files directly on disk.")
+        for rel in scoped["scoped_target_paths"]:
+            if is_sensitive_path(rel, tainted):
+                body_sections.append(f"{rel} (SENSITIVE FILE - DO NOT DUMP)")
+            else:
+                body_sections.append(rel)
+        body_sections.append("")
+
+    text = "\n".join(body_sections) + ("\n" if body_sections else "")
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_diff_bytes:
+        text = encoded[:max_diff_bytes].decode("utf-8", errors="ignore") + f"\n... [DIFF TRUNCATED at {max_diff_bytes} bytes] ...\n"
+        return text, True, errors
+    return text, False, errors
+
+
 def build_full_changes_diff(
     repo: Path,
     git_state: dict[str, Any],
@@ -1180,11 +1734,12 @@ def build_delta_diff(
 
         udiff = format_unified_diff(old_lines, new_lines, from_file, to_file)
         if not udiff:
-            if prev_status == "present" and curr_status == "present":
-                append_chunk(f"=== {rel} (encoding/BOM-only change; decoded text identical) ===\n")
-            elif curr_status == "present" and prev_status != "present":
+            prev_existed = (prev_status == "present") or (from_file != "/dev/null")
+            if prev_existed and curr_status == "present":
+                append_chunk(f"=== {rel} (encoding/BOM-only change or unchanged vs prev_head; decoded text identical) ===\n")
+            elif curr_status == "present" and not prev_existed:
                 append_chunk(f"=== {rel} (empty file added) ===\n")
-            elif prev_status == "present" and curr_status != "present":
+            elif prev_existed and curr_status != "present":
                 append_chunk(f"=== {rel} (empty file deleted) ===\n")
             else:
                 append_chunk(f"=== {rel} (status changed: {prev_status} -> {curr_status}) ===\n")
@@ -1194,8 +1749,8 @@ def build_delta_diff(
     return delta_files, "".join(chunks), truncated
 
 
-VALID_SNAPSHOT_MODES = {"full-changes", "full-repo", "delta"}
-VALID_BASELINE_MODES = {"full-changes", "full-repo"}
+VALID_SNAPSHOT_MODES = {"full-changes", "scoped", "full-repo", "delta"}
+VALID_BASELINE_MODES = {"full-changes", "scoped", "full-repo"}
 
 
 def validate_prev_snapshot_schema(loaded: Any) -> tuple[bool, str]:
@@ -1238,6 +1793,24 @@ def validate_prev_snapshot_schema(loaded: Any) -> tuple[bool, str]:
             return False, "'baseline_mode' must match 'mode' when 'mode' is not 'delta'"
     elif loaded.get("mode") == "delta":
         return False, "'baseline_mode' is required when 'mode' is 'delta'"
+    if "scope" in loaded and loaded["scope"] is not None:
+        sc = loaded["scope"]
+        if not isinstance(sc, dict):
+            return False, "'scope' must be a JSON object or null"
+        for list_key in ("targets", "commits", "tickets", "greps"):
+            if list_key in sc:
+                lv = sc[list_key]
+                if not isinstance(lv, list) or not all(isinstance(x, str) and "\x00" not in x for x in lv):
+                    return False, f"'scope.{list_key}' must be a list of strings without NUL bytes"
+        for str_key in ("branch", "base", "commit_range", "author", "since", "until"):
+            if str_key in sc and sc[str_key] is not None:
+                sv = sc[str_key]
+                if not isinstance(sv, str) or "\x00" in sv:
+                    return False, f"'scope.{str_key}' must be a string without NUL bytes or null"
+    if "baseline_dirty" in loaded and loaded["baseline_dirty"] is not None:
+        bd = loaded["baseline_dirty"]
+        if not isinstance(bd, list) or not all(isinstance(x, str) and x and "\x00" not in x for x in bd):
+            return False, "'baseline_dirty' must be a list of non-empty strings without NUL bytes"
     return True, ""
 
 
@@ -1294,12 +1867,13 @@ def process_repo(
     max_blob_bytes: int,
     max_diff_bytes: int,
     max_repo_files: int,
+    scoped_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     repo_out = out_dir / repo_id
     repo_out.mkdir(parents=True, exist_ok=True)
 
-    warnings: list[str] = []
-    errors: list[str] = list(git_state.get("errors", []))
+    warnings: list[str] = list(scoped_result.get("warnings", [])) if scoped_result else []
+    errors: list[str] = list(git_state.get("errors", [])) + (list(scoped_result.get("errors", [])) if scoped_result else [])
     # Always purge ALL prior artifacts once up front so no stale blob, diff, or symlink survives
     purge_errs = clean_repo_out_artifacts(repo_out, STALE_ALL_ARTIFACTS)
     if purge_errs:
@@ -1495,18 +2069,32 @@ def process_repo(
     write_utf8_lf(repo_out / "repo_file_list.txt", "\n".join(repo_files_all) + ("\n" if repo_files_all else ""))
 
     list_truncated = False
+    baseline_dirty: list[str] | None = None
     if mode == "full-repo" or (mode == "delta" and baseline_mode == "full-repo"):
         list_truncated = repo_list_truncated
         in_scope_files = sorted(set(repo_files_all) | set(dirty_files))
+    elif mode == "scoped" and scoped_result is not None:
+        baseline_dirty = list(dirty_files)
+        in_scope_files = list(scoped_result["in_scope_files"])
     elif mode == "delta" and prev_data is not None:
         prev_keys = set(prev_data.get("files", {}).keys())
-        in_scope_files = sorted(set(dirty_files) | prev_keys)
+        if baseline_mode == "scoped" and isinstance(prev_data.get("baseline_dirty"), list):
+            # Exclude pre-existing out-of-scope dirty/unpushed files from delta-after-scoped
+            baseline_dirty = list(prev_data["baseline_dirty"])
+            base_dirty_set = set(baseline_dirty)
+            newly_dirty = set(dirty_files) - base_dirty_set
+            in_scope_files = sorted(prev_keys | newly_dirty)
+        else:
+            in_scope_files = sorted(set(dirty_files) | prev_keys)
     else:
         in_scope_files = dirty_files
 
     # Recompute transitive taint closure with previous round's tainted paths + current rename/copy edges
+    all_rename_edges = list(git_state.get("rename_edges", []))
+    if scoped_result:
+        all_rename_edges.extend(scoped_result.get("rename_edges", []))
     tainted = compute_tainted_closure(
-        git_state.get("rename_edges", []),
+        all_rename_edges,
         set(in_scope_files),
         tainted | prev_tainted,
     )
@@ -1520,9 +2108,32 @@ def process_repo(
             errors.append(f"git ls-files (tracked) failed: {tr_err}")
 
     save_blobs_for = set(dirty_files)
-    if mode == "full-repo" or baseline_mode == "full-repo":
+    if mode == "scoped":
+        save_blobs_for |= set(in_scope_files)
+    elif mode == "full-repo" or baseline_mode == "full-repo":
         if not errors:
             save_blobs_for |= (set(in_scope_files) - tracked_set)
+
+    scope_meta: dict[str, Any] | None = None
+    if mode == "scoped" and scoped_result is not None:
+        scope_meta = {
+            "targets": scoped_result["targets"],
+            "branch": scoped_result["branch"],
+            "base": scoped_result["base"],
+            "commit_range": scoped_result["commit_range"],
+            "commits": scoped_result["commits"],
+            "author": scoped_result["author"],
+            "since": scoped_result["since"],
+            "until": scoped_result["until"],
+            "last_commits": scoped_result["last_commits"],
+            "tickets": scoped_result["tickets"],
+            "greps": scoped_result["greps"],
+            "include_working_tree": scoped_result["include_working_tree"],
+            "checked_out_branch_matches": scoped_result["checked_out_branch_matches"],
+            "matched_commit_count": len(scoped_result["matched_shas"]),
+        }
+    elif mode == "delta" and prev_data is not None and isinstance(prev_data.get("scope"), dict):
+        scope_meta = prev_data["scope"]
 
     curr_blobs_dir = repo_out / "blobs"
     curr_state = save_blob_and_hashes(repo, in_scope_files, curr_blobs_dir, max_blob_bytes, save_blobs_for, tainted)
@@ -1534,6 +2145,8 @@ def process_repo(
                 "repo_id": repo_id,
                 "mode": mode,
                 "baseline_mode": baseline_mode,
+                "scope": scope_meta,
+                "baseline_dirty": baseline_dirty,
                 "head_sha": git_state["head_sha"],
                 "tainted_sensitive": sorted(tainted),
                 "files": curr_state,
@@ -1554,6 +2167,14 @@ def process_repo(
     if mode == "full-changes":
         diff_file = repo_out / "diff.txt"
         diff_text, diff_truncated, diff_errs = build_full_changes_diff(repo, git_state, max_diff_bytes, sensitive_files, tainted)
+        errors.extend(diff_errs)
+        write_utf8_lf(diff_file, diff_text)
+        diff_path_out = str(diff_file)
+    elif mode == "scoped" and scoped_result is not None:
+        diff_file = repo_out / "diff.txt"
+        diff_text, diff_truncated, diff_errs = build_scoped_diff(
+            repo, git_state, scoped_result, max_diff_bytes, sensitive_files, tainted
+        )
         errors.extend(diff_errs)
         write_utf8_lf(diff_file, diff_text)
         diff_path_out = str(diff_file)
@@ -1631,6 +2252,8 @@ def process_repo(
         "--- git status --short -uall ---",
         st_short_text,
     ]
+    if scope_meta:
+        status_lines.extend(["", "--- SCOPE ---", json.dumps(scope_meta, indent=2)])
     if sensitive_files:
         status_lines.extend(["", "--- SENSITIVE FILE WARNINGS ---", *sensitive_files])
     if warnings:
@@ -1648,6 +2271,7 @@ def process_repo(
         "has_changes": git_state["has_changes"],
         "mode": mode,
         "baseline_mode": baseline_mode,
+        "scope": scope_meta,
         "delta_fallback_used": delta_fallback_used,
         "in_scope_file_count": len(in_scope_files),
         "file_list_truncated": list_truncated,
@@ -1683,7 +2307,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Prepare read-only snapshots for review-loop.")
     parser.add_argument("--workspace", help="Workspace directory to auto-discover git repositories")
     parser.add_argument("--repo", action="append", default=[], help="Explicit repo path (repeatable; combines with --workspace)")
-    parser.add_argument("--mode", choices=("full-changes", "delta", "full-repo"), default="full-changes")
+    parser.add_argument(
+        "--mode",
+        choices=("full-changes", "scoped", "delta", "full-repo"),
+        default=None,
+        help="Snapshot mode (auto-selects 'scoped' when scope flags are provided, otherwise 'full-changes')",
+    )
     parser.add_argument("--out-dir", required=True, help="Output directory (must be outside target repos)")
     parser.add_argument("--prev-snapshot", help="Previous round snapshot root directory (required for --mode delta)")
     parser.add_argument(
@@ -1691,15 +2320,118 @@ def main() -> int:
         action="store_true",
         help="Allow --mode delta to fall back to full-changes when prior repo snapshot state is absent",
     )
+    # Flexible scope selectors (--mode scoped)
+    parser.add_argument("--target", action="append", default=[], help="Relative file, directory, or pathspec to review (repeatable)")
+    parser.add_argument("--branch", help="Target branch or ref to review")
+    parser.add_argument("--base", help="Base ref for --branch comparison (auto-detected if omitted)")
+    parser.add_argument("--commit-range", help="Explicit git revision range (e.g., main...feature or HEAD~3..HEAD)")
+    parser.add_argument("--commit", action="append", default=[], help="Explicit commit SHA/ref to review (repeatable)")
+    parser.add_argument("--author", help="Filter commits by author name or email")
+    parser.add_argument("--since", help="Filter commits since time/date expression (e.g., '24 hours ago', '7 days ago', '2026-12-01')")
+    parser.add_argument("--until", help="Filter commits until time/date expression")
+    parser.add_argument("--last-commits", type=int, help="Limit to the last N matching commits")
+    parser.add_argument("--ticket", action="append", default=[], help="Match ticket/issue/PR ID literally in commit messages (repeatable)")
+    parser.add_argument("--grep", action="append", default=[], help="Match regex pattern in commit messages (repeatable)")
+    parser.add_argument(
+        "--include-working-tree",
+        action="store_true",
+        help="In scoped mode, also include uncommitted/untracked working-tree changes (filtered by --target if set)",
+    )
     parser.add_argument("--max-depth", type=int, default=2, help="Subdirectory scan depth for --workspace")
     parser.add_argument("--max-blob-bytes", type=int, default=DEFAULT_MAX_BLOB_BYTES)
     parser.add_argument("--max-diff-bytes", type=int, default=DEFAULT_MAX_DIFF_BYTES)
     parser.add_argument("--max-repo-files", type=int, default=DEFAULT_MAX_REPO_FILES)
-    parser.add_argument("--include-clean", action="store_true", help="Include clean repos when auto-discovering")
+    parser.add_argument("--include-clean", action="store_true", help="Include clean/unmatched repos when auto-discovering")
     args = parser.parse_args()
 
     if not args.workspace and not args.repo:
         parser.error("Provide --workspace and/or at least one --repo")
+
+    has_scope_flags = any([
+        bool(args.target),
+        args.branch is not None,
+        args.base is not None,
+        args.commit_range is not None,
+        bool(args.commit),
+        args.author is not None,
+        args.since is not None,
+        args.until is not None,
+        args.last_commits is not None,
+        bool(args.ticket),
+        bool(args.grep),
+        args.include_working_tree,
+    ])
+    if args.mode is None:
+        args.mode = "scoped" if has_scope_flags else "full-changes"
+    elif args.mode != "scoped" and has_scope_flags:
+        parser.error(f"Scope filter flags cannot be combined with --mode {args.mode}; use --mode scoped")
+    elif args.mode == "scoped" and not has_scope_flags:
+        parser.error(
+            "--mode scoped requires at least one selector "
+            "(--target, --branch, --commit-range, --commit, --author, --since, --until, --last-commits, --ticket, --grep, or --include-working-tree)"
+        )
+
+    if args.max_depth < 1:
+        parser.error("--max-depth must be >= 1")
+    if args.max_blob_bytes < 0:
+        parser.error("--max-blob-bytes must be >= 0")
+    if args.max_diff_bytes < 0:
+        parser.error("--max-diff-bytes must be >= 0")
+    if args.max_repo_files < 1:
+        parser.error("--max-repo-files must be >= 1")
+
+    scope_cfg: dict[str, Any] | None = None
+    if args.mode == "scoped":
+        if args.base and not args.branch:
+            parser.error("--base requires --branch")
+        if args.commit_range and (args.branch or args.commit):
+            parser.error("--commit-range cannot be combined with --branch or --commit")
+        if args.branch and args.commit:
+            parser.error("--branch cannot be combined with --commit")
+        if args.last_commits is not None and args.last_commits < 1:
+            parser.error("--last-commits must be >= 1")
+        for label, val in (("--branch", args.branch), ("--base", args.base), ("--commit-range", args.commit_range)):
+            if val is not None:
+                err = validate_git_ref_arg(label, val)
+                if err:
+                    parser.error(err)
+        for cref in args.commit:
+            err = validate_git_ref_arg("--commit", cref)
+            if err:
+                parser.error(err)
+        for label, val in (("--author", args.author), ("--since", args.since), ("--until", args.until)):
+            if val is not None:
+                err = validate_text_filter_arg(label, val)
+                if err:
+                    parser.error(err)
+        for tval in args.ticket:
+            err = validate_text_filter_arg("--ticket", tval)
+            if err:
+                parser.error(err)
+        for gval in args.grep:
+            err = validate_text_filter_arg("--grep", gval)
+            if err:
+                parser.error(err)
+        norm_targets: list[str] = []
+        for raw_t in args.target:
+            nt, terr = normalize_target_arg(raw_t)
+            if terr or nt is None:
+                parser.error(terr or f"Invalid --target: {raw_t!r}")
+            norm_targets.append(nt)
+        scope_cfg = {
+            "targets": norm_targets,
+            "branch": args.branch,
+            "base": args.base,
+            "commit_range": args.commit_range,
+            "commits": list(args.commit),
+            "author": args.author,
+            "since": normalize_time_expr(args.since) if args.since else None,
+            "until": normalize_time_expr(args.until) if args.until else None,
+            "last_commits": args.last_commits,
+            "tickets": list(args.ticket),
+            "greps": list(args.grep),
+            "include_working_tree": bool(args.include_working_tree),
+        }
 
     prev_dir: Path | None = None
     if args.mode == "delta":
@@ -1819,13 +2551,30 @@ def main() -> int:
             print(f"[ERROR] Git inspection failed for {repo}: {'; '.join(git_state['errors'])}", file=sys.stderr)
             continue
 
+        scoped_result: dict[str, Any] | None = None
+        if args.mode == "scoped" and scope_cfg is not None:
+            scoped_result = resolve_scoped_selection(
+                repo=repo,
+                git_state=git_state,
+                scope_cfg=scope_cfg,
+                explicit_repo=(repo in explicit_repos),
+            )
+            if scoped_result["errors"]:
+                if not is_symlink_or_junction(repo_out) and repo_out.is_dir():
+                    clean_errs = clean_repo_out_artifacts(repo_out, STALE_ALL_ARTIFACTS)
+                    scoped_result["errors"].extend(clean_errs)
+                errored_repos.append({"repo": str(repo), "repo_id": repo_id, "errors": scoped_result["errors"]})
+                print(f"[ERROR] Scoped selection failed for {repo}: {'; '.join(scoped_result['errors'])}", file=sys.stderr)
+                continue
+
         must_include = (
             args.mode == "full-repo"
             or repo in explicit_repos
             or repo in prev_repo_paths
             or args.include_clean
         )
-        if not must_include and not git_state["has_changes"]:
+        has_repo_work = scoped_result["has_matches"] if scoped_result is not None else git_state["has_changes"]
+        if not must_include and not has_repo_work:
             if not is_symlink_or_junction(repo_out) and repo_out.is_dir():
                 clean_errs = clean_repo_out_artifacts(repo_out, STALE_ALL_ARTIFACTS)
                 if clean_errs:
@@ -1846,6 +2595,7 @@ def main() -> int:
             max_blob_bytes=args.max_blob_bytes,
             max_diff_bytes=args.max_diff_bytes,
             max_repo_files=args.max_repo_files,
+            scoped_result=scoped_result,
         )
         included.append(entry)
         if entry["errors"]:
@@ -1853,6 +2603,7 @@ def main() -> int:
 
     manifest = {
         "mode": args.mode,
+        "scope": scope_cfg,
         "out_dir": str(out_dir),
         "prev_snapshot": str(prev_dir) if prev_dir else None,
         "repos_included": included,
